@@ -807,6 +807,63 @@ class ZstdDictSpec extends AnyFlatSpec {
       ddict2.close
       assert((input ++ input).toSeq == output.toSeq)
     }
+
+    it should s"keep multi-dict mode dicts alive after leaving multi-dict mode in ZstdInputStream with legacy $legacy" in {
+      val cdict = new ZstdDictCompress(dict, 0, dict.length, 1)
+      val compressed = compressWithDict(cdict)
+      cdict.close
+
+      val ddict  = new ZstdDictDecompress(dict)
+      val ddict2 = new ZstdDictDecompress(dict2)
+      val ddict3 = new ZstdDictDecompress(dict2)
+      val zis    = new ZstdInputStreamNoFinalizer(new ByteArrayInputStream(compressed))
+      zis.setRefMultipleDDicts(true)
+      zis.setDict(ddict)
+      // leaving multi-dict mode does not drop ddict from the native ddictSet
+      zis.setRefMultipleDDicts(false)
+      // loading a single-mode dict must not release the multi-mode one
+      zis.setDict(ddict2)
+      intercept[IllegalStateException] {
+        ddict.close
+      }
+      intercept[IllegalStateException] {
+        ddict2.close
+      }
+      // replacing a single-mode dict releases only that one
+      zis.setDict(ddict3)
+      ddict2.close
+      intercept[IllegalStateException] {
+        ddict.close
+      }
+      intercept[IllegalStateException] {
+        ddict3.close
+      }
+      // ddict is still found by its id in the native ddictSet
+      zis.setRefMultipleDDicts(true)
+      val output = readFully(zis)
+      zis.close
+      ddict.close
+      ddict3.close
+      assert(input.toSeq == output.toSeq)
+    }
+
+    it should s"release only a replaced single-mode dict in ZstdInputStream with legacy $legacy" in {
+      val ddict  = new ZstdDictDecompress(dict)
+      val ddict2 = new ZstdDictDecompress(dict2)
+      val zis    = new ZstdInputStreamNoFinalizer(new ByteArrayInputStream(Zstd.compressUsingDict(input, dict, 1)))
+      zis.setDict(ddict2)
+      zis.setRefMultipleDDicts(true)
+      zis.setDict(ddict)
+      // ddict2 was replaced as the current dict and was never in the ddictSet
+      ddict2.close
+      // ddict was loaded in multi-dict mode, so it stays in use after leaving it
+      zis.setRefMultipleDDicts(false)
+      intercept[IllegalStateException] {
+        ddict.close
+      }
+      zis.close
+      ddict.close
+    }
   }
 
   // offset/length pairs that point outside of a 16 bytes dictionary buffer
