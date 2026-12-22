@@ -1149,4 +1149,33 @@ class ZstdDictSpec extends AnyFlatSpec {
     // the context is not left marked as in use
     ctx.close()
   }
+
+  // GHSA-825q-6m8w-vrfg: setDict/setLongMax must hold the stream monitor, so they cannot race close()
+  // (or a read) and touch the native stream after it was freed
+  val bufferStreamRaceDict = train(false, 512)
+  val concurrentBufferStreamCalls: List[(String, ZstdDirectBufferDecompressingStreamNoFinalizer => Any)] = List(
+    "setDict(byte[])"             -> (_.setDict(bufferStreamRaceDict)),
+    "setDict(ZstdDictDecompress)" -> (_.setDict(new ZstdDictDecompress(bufferStreamRaceDict))),
+    "setLongMax"                  -> (_.setLongMax(27))
+  )
+
+  for ((name, call) <- concurrentBufferStreamCalls) {
+    "ZstdDirectBufferDecompressingStreamNoFinalizer" should s"serialize $name with close" in {
+      val src = ByteBuffer.allocateDirect(16)
+      src.flip()
+      val zis = new ZstdDirectBufferDecompressingStreamNoFinalizer(src)
+      var other: (Thread, Thread.State, Array[Throwable]) = null
+      zis.synchronized {
+        other = runConcurrently(() => call(zis))
+      }
+      other._1.join()
+      assert(other._2 == Thread.State.BLOCKED, s"$name ran without holding the stream monitor")
+      assert(other._3(0) == null)
+      zis.close()
+      val e = intercept[IOException] {
+        call(zis)
+      }
+      assert(e.getMessage == "Stream closed")
+    }
+  }
 }
